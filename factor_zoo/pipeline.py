@@ -27,6 +27,14 @@ def run_research(
     prefix: str = "",
 ) -> dict[str, pd.DataFrame]:
     """Run universe, factor, evaluation and backtest stages in memory."""
+    design_end = pd.Timestamp(settings.walk_forward["design_end"])
+    validation_end = pd.Timestamp(settings.walk_forward["validation_end"])
+    test_start = pd.Timestamp(settings.walk_forward.get(
+        "test_start", validation_end + pd.Timedelta(days=1)
+    ))
+    if not design_end < validation_end < test_start:
+        raise ValueError("walk_forward requires design_end < validation_end < test_start")
+
     settings.prepare_dirs()
     dates = data.rebalance_dates(panel)
     universe = data.build_universe(settings, panel=panel, industry=industry)
@@ -47,11 +55,15 @@ def run_research(
         data_1m, min_cross_section=int(settings.factors["min_cross_section"])
     )
     summary = _add_p_values(evaluate.ic_summary(ic))
-    period_ic = evaluate.ic_by_period(
-        ic,
-        settings.walk_forward["design_end"],
-        settings.walk_forward["validation_end"],
-    )
+    # One-month labels are known only at their next rebalance close. Drop
+    # signals whose returns finish in a later period before calculating ICIR.
+    next_rebalance = pd.Series(dates[1:], index=dates[:-1], dtype="datetime64[ns]")
+    signal_date = ic["date"]
+    label_end = signal_date.map(next_rebalance)
+    design_ic = signal_date.le(design_end) & label_end.le(design_end)
+    validation_ic = signal_date.gt(design_end) & label_end.le(validation_end)
+    test_ic = signal_date.ge(test_start)
+    period_ic = evaluate.ic_by_period(ic.loc[design_ic | validation_ic | test_ic], design_end, validation_end)
     quantiles = evaluate.factor_quantiles(
         data_1m,
         n_quantiles=int(settings.portfolio["n_quantiles"]),
@@ -65,10 +77,11 @@ def run_research(
         min_cross_section=int(settings.factors["min_cross_section"]),
     )
     correlation = evaluate.factor_correlation(
-        neutral_factors, min_cross_section=int(settings.factors["min_cross_section"])
+        neutral_factors.loc[neutral_factors["date"].le(validation_end)],
+        min_cross_section=int(settings.factors["min_cross_section"]),
     )
-    selected = evaluate.select_factors(
-        period_ic,
+    selected = [] if period_ic.empty else evaluate.select_factors(
+        period_ic.loc[period_ic["period"].ne("test")],
         correlation,
         max_factors=int(settings.portfolio["max_factors"]),
         correlation_threshold=float(settings.portfolio["correlation_threshold"]),
@@ -82,15 +95,20 @@ def run_research(
         top_fraction=float(settings.portfolio["top_fraction"]),
         max_weight=float(settings.portfolio["max_weight"]),
     ) if not scores.empty else pd.DataFrame(columns=["date", "code", "weight"])
+    labels = forward.loc[forward["horizon"].eq(1), ["date", "code", "forward_return"]]
+    cost_bps = float(settings.portfolio["cost_bps"])
+    annualization = int(settings.portfolio["annualization"])
     backtest, metrics = evaluate.backtest_long_only(
-        weights,
-        data_1m[["date", "code", "forward_return"]],
-        cost_bps=float(settings.portfolio["cost_bps"]),
-        periods_per_year=int(settings.portfolio["annualization"]),
-    ) if not weights.empty else (
-        pd.DataFrame(),
-        pd.DataFrame(),
+        weights, labels, cost_bps, annualization, benchmark_universe=universe
     )
+    # Restart the strategy and benchmark from cash in the holdout run.
+    test_weights = weights.loc[weights["date"].ge(test_start)]
+    test_series, _ = evaluate.backtest_long_only(
+        test_weights, labels, cost_bps, annualization, benchmark_universe=universe
+    )
+    fees = {0.0, cost_bps}
+    fees.update(float(fee) for fee in settings.portfolio.get("cost_sensitivity_bps", ()))
+    sensitivity = evaluate.backtest_cost_sensitivity(test_series, sorted(fees), annualization)
 
     name = f"{prefix}_" if prefix else ""
     outputs = {
@@ -109,17 +127,25 @@ def run_research(
         "weights": weights,
         "backtest_series": backtest,
         "backtest_metrics": metrics,
+        "backtest_cost_sensitivity": sensitivity,
     }
     for key in (
         "universe", "factors_raw", "factors_neutral", "forward_returns", "ic_daily",
         "ic_summary", "ic_by_period", "quantiles", "quantile_summary", "decay",
         "correlation", "selected_factors", "weights", "backtest_series", "backtest_metrics",
+        "backtest_cost_sensitivity",
     ):
         frame = outputs[key]
-        if frame.empty:
-            continue
         suffix = ".parquet" if key in {"universe", "factors_raw", "factors_neutral", "forward_returns"} else ".csv"
         path = settings.results_dir / f"{name}{key}{suffix}"
+        if frame.empty:
+            # A rerun can select no factors after excluding boundary labels.
+            if key in {
+                "ic_by_period", "selected_factors", "weights", "backtest_series", "backtest_metrics",
+                "backtest_cost_sensitivity",
+            }:
+                path.unlink(missing_ok=True)
+            continue
         path.parent.mkdir(parents=True, exist_ok=True)
         if suffix == ".parquet":
             frame.to_parquet(path, index=False)

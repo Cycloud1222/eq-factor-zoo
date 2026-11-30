@@ -337,19 +337,13 @@ def performance_stats(returns: pd.Series, periods_per_year: int = 12) -> dict:
     }
 
 
-def backtest_long_only(
-    weights: pd.DataFrame,
-    labels: pd.DataFrame,
-    cost_bps: float = 10.0,
-    periods_per_year: int = 12,
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-    weights = weights.copy().sort_values(["date", "code"])
-    labels = labels[["date", "code", "forward_return"]].copy()
-    merged = weights.merge(labels, on=["date", "code"], how="inner", validate="one_to_one")
+def _holding_returns(weights: pd.DataFrame, labels: pd.DataFrame) -> pd.DataFrame:
+    positions = weights.merge(labels, on=["date", "code"], how="left", validate="one_to_one")
     rows = []
     previous = pd.Series(dtype=float)
-    for date, group in merged.groupby("date", sort=True):
+    for date, group in positions.groupby("date", sort=True):
         weights_today = group.set_index("code")["weight"]
+        # A missing return contributes zero P&L and still counts toward target turnover.
         gross = float((group["weight"] * group["forward_return"]).sum())
         all_codes = previous.index.union(weights_today.index)
         turnover = float(
@@ -358,28 +352,81 @@ def backtest_long_only(
             .abs()
             .sum()
         )
-        cost = turnover * cost_bps / 10000.0
-        rows.append({
-            "date": date,
-            "gross_return": gross,
-            "turnover": turnover,
-            "cost": cost,
-            "net_return": gross - cost,
-        })
+        rows.append({"date": date, "gross_return": gross, "turnover": turnover})
         previous = weights_today
-    strategy = pd.DataFrame(rows)
-    benchmark = (
-        labels.groupby("date", as_index=False)["forward_return"]
-        .mean()
-        .rename(columns={"forward_return": "benchmark_return"})
+    return pd.DataFrame(rows, columns=["date", "gross_return", "turnover"])
+
+
+def _deduct_costs(series: pd.DataFrame, cost_bps: float) -> pd.DataFrame:
+    if not np.isfinite(cost_bps) or cost_bps < 0:
+        raise ValueError("cost_bps must be finite and nonnegative")
+    rate = cost_bps / 10000.0
+    result = series.copy()
+    result["cost"] = result["turnover"] * rate
+    result["net_return"] = result["gross_return"] - result["cost"]
+    result["benchmark_cost"] = result["benchmark_turnover"] * rate
+    result["benchmark_net_return"] = result["benchmark_return"] - result["benchmark_cost"]
+    result["excess_return"] = result["net_return"] - result["benchmark_net_return"]
+    return result
+
+
+def backtest_long_only(
+    weights: pd.DataFrame,
+    labels: pd.DataFrame,
+    cost_bps: float = 10.0,
+    periods_per_year: int = 12,
+    *,
+    benchmark_universe: pd.DataFrame | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Charge both portfolios for changes in target weights, starting from cash."""
+    labels = labels[["date", "code", "forward_return"]].dropna(subset=["forward_return"])
+    dates = weights["date"].loc[weights["date"].isin(labels["date"])].unique()
+    if not len(dates):
+        return pd.DataFrame(), pd.DataFrame()
+    universe = labels if benchmark_universe is None else benchmark_universe
+    benchmark_weights = universe.loc[universe["date"].isin(dates), ["date", "code"]].copy()
+    if benchmark_weights["date"].nunique() != len(dates):
+        raise ValueError("benchmark universe must cover every evaluated strategy date")
+    benchmark_weights["weight"] = 1.0 / benchmark_weights.groupby("date")["code"].transform("size")
+
+    strategy = _holding_returns(weights.loc[weights["date"].isin(dates)], labels)
+    benchmark = _holding_returns(benchmark_weights, labels).rename(
+        columns={"gross_return": "benchmark_return", "turnover": "benchmark_turnover"}
     )
-    result = strategy.merge(benchmark, on="date", how="left")
-    result["excess_return"] = result["net_return"] - result["benchmark_return"]
+    result = _deduct_costs(
+        strategy.merge(benchmark, on="date", validate="one_to_one"), cost_bps
+    )
     metrics = pd.DataFrame([
         {"series": "strategy", **performance_stats(result["net_return"], periods_per_year)},
-        {"series": "benchmark", **performance_stats(result["benchmark_return"], periods_per_year)},
+        {"series": "benchmark", **performance_stats(result["benchmark_net_return"], periods_per_year)},
     ])
     return result, metrics
+
+
+def backtest_cost_sensitivity(
+    series: pd.DataFrame, fees_bps: list[float], periods_per_year: int = 12
+) -> pd.DataFrame:
+    """Compare fees on the same holdings and returns for every scenario."""
+    if series.empty:
+        return pd.DataFrame()
+    strategy_gross = performance_stats(series["gross_return"], periods_per_year)["annual_return"]
+    benchmark_gross = performance_stats(series["benchmark_return"], periods_per_year)["annual_return"]
+    rows = []
+    for fee in fees_bps:
+        net = _deduct_costs(series, fee)
+        strategy_net = performance_stats(net["net_return"], periods_per_year)["annual_return"]
+        benchmark_net = performance_stats(net["benchmark_net_return"], periods_per_year)["annual_return"]
+        rows.append({
+            "cost_bps": fee,
+            "months": len(net),
+            "strategy_gross_annual": strategy_gross,
+            "benchmark_gross_annual": benchmark_gross,
+            "strategy_net_annual": strategy_net,
+            "benchmark_net_annual": benchmark_net,
+            "annual_net_excess": strategy_net - benchmark_net,
+            "mean_monthly_net_excess": net["excess_return"].mean(),
+        })
+    return pd.DataFrame(rows)
 
 
 def save_table(frame: pd.DataFrame, path: str | Path) -> None:

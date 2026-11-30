@@ -25,6 +25,7 @@ def write_report(settings: Settings, prefix: str = "") -> Path:
     quantiles = _read_csv(results / f"{name}quantile_summary.csv")
     metrics = _read_csv(results / f"{name}backtest_metrics.csv")
     series = _read_csv(results / f"{name}backtest_series.csv")
+    sensitivity = _read_csv(results / f"{name}backtest_cost_sensitivity.csv")
     selected = _read_csv(results / f"{name}selected_factors.csv")
     if ic.empty and metrics.empty:
         raise FileNotFoundError("没有可报告的结果，请先运行 research 或 demo")
@@ -51,11 +52,15 @@ def write_report(settings: Settings, prefix: str = "") -> Path:
         series = series.copy()
         series["date"] = pd.to_datetime(series["date"])
         series["strategy_cum"] = (1 + series["net_return"]).cumprod()
-        series["benchmark_cum"] = (1 + series["benchmark_return"]).cumprod()
+        net_benchmark = "benchmark_net_return" in series.columns
+        benchmark = "benchmark_net_return" if net_benchmark else "benchmark_return"
+        series["benchmark_cum"] = (1 + series[benchmark]).cumprod()
         fig, ax = plt.subplots(figsize=(10, 5))
-        ax.plot(series["date"], series["strategy_cum"], label="Strategy")
-        ax.plot(series["date"], series["benchmark_cum"], label="EW benchmark")
-        ax.set_title("Long-only factor portfolio")
+        ax.plot(series["date"], series["strategy_cum"], label="Strategy (net)")
+        benchmark_label = "EW benchmark (net)" if net_benchmark else "EW benchmark (gross)"
+        ax.plot(series["date"], series["benchmark_cum"], label=benchmark_label)
+        ax.set_title("Full-sample factor portfolio")
+        ax.set_xlabel("Signal month")
         ax.set_ylabel("Cumulative NAV")
         ax.legend()
         fig.tight_layout()
@@ -80,14 +85,30 @@ def write_report(settings: Settings, prefix: str = "") -> Path:
     if not quantiles.empty:
         lines += ["## 分组摘要", "", quantiles.to_markdown(index=False, floatfmt=".4f"), ""]
     if not metrics.empty:
-        lines += ["## 回测指标", "", metrics.to_markdown(index=False, floatfmt=".4f"), ""]
+        lines += ["## 全样本回测指标", "", metrics.to_markdown(index=False, floatfmt=".4f"), ""]
+    if not sensitivity.empty:
+        table = sensitivity.rename(columns={
+            "cost_bps": "单边费率（bps）",
+            "months": "期数",
+            "strategy_gross_annual": "策略毛年化",
+            "benchmark_gross_annual": "等权毛年化",
+            "strategy_net_annual": "策略净年化",
+            "benchmark_net_annual": "等权净年化",
+            "annual_net_excess": "净年化差",
+            "mean_monthly_net_excess": "月均净超额",
+        })
+        lines += [
+            "## 样本外成本敏感性", "",
+            "两边从空仓开始，各按月末目标权重的变化量与同一单边费率计费。净年化差为两边扣费后年化收益之差。", "",
+            table.to_markdown(index=False, floatfmt=("g", ".0f", ".2%", ".2%", ".2%", ".2%", ".2%", ".3%")), "",
+        ]
     lines += ["## 图表", "", *[line + "\n" for line in figure_lines]]
     lines += [
         "## 解释边界",
         "",
         "- 当前组合是研究性 long-only 组合，不等同于可实盘策略。",
         "- 需要使用真实数据、滚动样本外和交易成本复核后才能写入简历或报告结论。",
-        "- 因子筛选只能使用设计和验证期；2023–2025 不得参与筛选。",
+        "- 因子筛选使用各阶段结束前已兑现的收益标签，相关性去重使用验证期结束前的因子值。测试期数据仅用于评价。",
     ]
     destination = docs_dir / f"{f'{prefix}_' if prefix else ''}factor_zoo_report.md"
     destination.write_text("\n".join(lines), encoding="utf-8")
