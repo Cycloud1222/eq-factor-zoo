@@ -1,0 +1,16 @@
+Table	Op	Msg_type	Msg_text
+review.sim_order	analyze	status	OK
+fee_total
+999.000999000987
+EXPLAIN
+-> Aggregate: sum(sim_order.fee)  (cost=72.3 rows=1) (actual time=7.85..7.85 rows=1 loops=1)
+    -> Filter: ((sim_order.portfolio = 'keep') and (sim_order.`phase` = 'H') and (sim_order.trade_day >= DATE'2026-01-01') and (sim_order.trade_day < DATE'2026-02-01'))  (cost=42.8 rows=295) (actual time=1.1..7.83 rows=121 loops=1)
+        -> Index lookup on sim_order using PRIMARY (phase='H')  (cost=42.8 rows=26537) (actual time=0.271..6.22 rows=17131 loops=1)
+
+Table	Op	Msg_type	Msg_text
+review.sim_order	analyze	status	OK
+fee_total
+999.000999000987
+EXPLAIN
+-> Aggregate: sum(sim_order.fee)  (cost=66.8 rows=1) (actual time=0.442..0.442 rows=1 loops=1)
+    -> Index range scan on sim_order using idx_book_day over (phase = 'H' AND portfolio = 'keep' AND '2026-01-01' <= trade_day < '2026-02-01'), with index condition: ((sim_order.portfolio = 'keep') and (sim_order.`phase` = 'H') and (sim_order.trade_day >= DATE'2026-01-01') and (sim_order.trade_day < DATE'2026-02-01'))  (cost=54.7 rows=121) (actual time=0.104..0.424 rows=121 loops=1)

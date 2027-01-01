@@ -1,0 +1,26 @@
+order_count	wrong_ledger_fee	single_ledger_fee	correct_order_fee
+121	120879.12	999.00	999.00
+
+orders_n	ledgers_n	joined_rows	retained_orders	no_order_days	max_buy_diff	max_sell_diff	max_fee_diff	max_count_diff	issues
+53154	2052	2052	53154	1950	0.000000000177	0.000000000218	0.000000000073	0	0
+
+compared_keys	issues	max_ratio_error
+102	0	0.00000000000000034369
+
+phase	portfolio	n_months	n_orders	fees_yuan	mean_turnover_pct	compound_net_pct
+D	base	23	4223	34045.74	109.633885	72.846348
+D	equal	23	27951	3204.70	11.575571	68.501477
+D	keep	23	3849	26005.50	83.603771	74.82406
+H	base	11	1976	11917.28	109.025696	-7.053491
+H	equal	11	13344	2062.32	18.550215	-7.623685
+H	keep	11	1811	9331.27	85.107616	-6.80254
+
+
+phase	portfolio	trade_day	reason	buy_diff	sell_diff	fee_diff	unfilled_diff
+H	base	2026-01-05	amount_or_count	0.000000000009	0.000000000000	0.999999999988	0
+
+phase	portfolio	trade_day	reason	buy_diff	sell_diff	fee_diff	unfilled_diff
+H	keep	2099-01-01	missing_ledger	NULL	NULL	NULL	NULL
+
+remaining_issues
+0
